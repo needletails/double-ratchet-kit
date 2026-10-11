@@ -17,7 +17,7 @@ let package = Package(
         ),
     ],
     dependencies: [
-        .package(url: "git@github.com:needletails/needletail-crypto.git", branch: "migrate/away-from-needletails-swift-crypto"),
+        .package(url: "https://github.com/needletails/needletail-crypto.git", branch: "migrate/away-from-needletails-swift-crypto"),
         .package(url: "https://github.com/needletails/needletail-logger.git", from: "3.1.5"),
         .package(url: "https://github.com/needletails/binary-codable.git", from: "1.0.3")
     ],
