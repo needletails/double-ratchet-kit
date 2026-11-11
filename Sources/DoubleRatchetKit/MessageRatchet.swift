@@ -48,11 +48,11 @@
  
  - `MessageRatchet`: Core ratchet state machine. Handles key rotation, message counters, and skipped key pruning.
  - `encryptHeader`: Serializes and encrypts the message header under the current header key (HKs).
- - `decryptHeader`: Decrypts the header using current, next, or skipped header keys. May trigger a DH ratchet step.
+ - `decryptHeaderWithWorkingState`: Decrypts the header using skipped header keys or the next keys on the header chain.
  
  ## Operational & Security Considerations
  
- - Bounded header-gap scanning: `decryptHeader` tries skipped header keys, then the current header key, and then advances the header key iteratively up to `maxSkippedMessageKeys`. This supports large out-of-order gaps while keeping per-message work bounded.
+ - Bounded header-gap scanning: `decryptHeaderWithWorkingState` tries skipped header keys, and then advances the header key iteratively up to `maxSkippedMessageKeys`. This supports large out-of-order gaps while keeping per-message work bounded.
  - Error surface: Internal crypto failures surface as `CryptoKitError` or specific `RatchetError` values (e.g., `missingConfiguration`, `receivingHeaderKeyIsNil`, `maxSkippedHeadersExceeded`). Callers should avoid exposing detailed crypto errors to untrusted clients.
  - Logging: Do not log key material or ciphertext in production. Any prints in this file are intended for debugging and must be disabled in production builds.
  */
@@ -130,8 +130,8 @@ import NeedleTailLogger
 /// - PQXDH Integration: Hybrid classical + post‑quantum handshake.
 ///
 /// ## Operational & Security Considerations
-/// - Bounded header‑gap scanning: `decryptHeader` tries skipped header keys, then current header
-///   key, then iteratively advances up to `maxSkippedMessageKeys`.
+/// - Bounded header‑gap scanning: `decryptHeaderWithWorkingState` tries skipped header keys, then
+///   iteratively advances up to `maxSkippedMessageKeys`.
 /// - Error surface: Internal errors surface as `CryptoKitError` or `RatchetError`
 ///   (e.g., `missingConfiguration`, `receivingHeaderKeyIsNil`, `maxSkippedHeadersExceeded`).
 /// - Logging: Avoid logging key material or ciphertext in production builds.
@@ -721,7 +721,6 @@ public actor MessageRatchet {
     ///   - `RatchetError.stateUninitialized` if the ratchet session state is missing.
     ///   - `RatchetError.headerDecryptFailed` if the header cannot be decrypted correctly.
     ///   - `RatchetError.decryptionFailed` if payload decryption fails.
-    ///   - `RatchetError.expiredKey` if the message uses an expired key (replay or out-of-order).
     ///   - `RatchetError.missingOneTimeKey` if OTK consistency is enforced and the key is missing.
     ///   - `RatchetError.maxSkippedHeadersExceeded` if too many messages were skipped.
     ///   - Other errors from cryptographic operations and key derivations.
@@ -738,6 +737,13 @@ public actor MessageRatchet {
         }
     }
     
+    /// Whether this frame's decrypt derives from PQXDH (bootstrap handshake or
+    /// epoch re-key), the only paths that consume our one-time private key.
+    private func oneTimeKeyRequiredForDecrypt(state: RatchetState, header: EncryptedHeader) async throws -> Bool {
+        if !state.receivingHandshakeFinished { return true }
+        return await core.hasReceivingKeyChanges(state: state, header: header)
+    }
+
     private func decryptImpl(_ message: RatchetMessage, sessionId: UUID) async throws -> Data {
         logger.log(level: .trace, message: "Ratchet decrypt started")
         
@@ -758,7 +764,11 @@ public actor MessageRatchet {
                 if let fetched = try await delegate?.fetchOneTimePrivateKey(otkId) {
                     state = await state.updateLocalOneTimePrivateKey(fetched)
                     configuration.state = state
-                } else if await core.enforceOTKConsistency {
+                } else if await core.enforceOTKConsistency,
+                          try await oneTimeKeyRequiredForDecrypt(state: state, header: message.header) {
+                    // The private half only feeds PQXDH: the bootstrap handshake and
+                    // epoch re-keys. A chain frame on an established lane that still
+                    // cites a stale id decrypts without it.
                     throw RatchetError.missingOneTimeKey
                 }
             }
@@ -771,11 +781,29 @@ public actor MessageRatchet {
         // hosts never emit this transition (they never clear the state copy),
         // so handling it unconditionally is safe. Identity re-keys always come
         // with a changed long-term or ML-KEM key and still take the epoch path.
-        if state.receivingHandshakeFinished,
-           state.remoteOneTimePublicKey != nil,
-           message.header.remoteOneTimePublicKey == nil,
-           state.remoteLongTermPublicKey == message.header.remoteLongTermPublicKey,
-           state.remoteMLKEMPublicKey == message.header.remoteMLKEMPublicKey {
+        var stateBeforeKeyChange: RatchetState?
+        let readsAsKeyChange = await core.hasReceivingKeyChanges(state: state, header: message.header)
+        let readsAsRetirement = state.remoteOneTimePublicKey != nil
+            && message.header.remoteOneTimePublicKey == nil
+            && !readsAsKeyChange
+
+        // A frame whose header a stashed key opens is older than the row: the keys it carries
+        // are ones the row already moved past, not a change. The stash is tried before the
+        // header is read as a retirement or a key change, so the speculative epoch, which
+        // stashes the live header chain and trims the oldest entries, never runs for a stale
+        // frame and nothing has to be rolled back for it.
+        var headerFromStash: (header: EncryptedHeader, consumed: SkippedHeaderMessage)?
+        if readsAsKeyChange || readsAsRetirement {
+            for skipped in state.skippedHeaderMessages {
+                if let opened = try? await attemptHeaderDecryption(encryptedHeader: message.header, chainKey: skipped.chainKey) {
+                    headerFromStash = (opened, skipped)
+                    break
+                }
+            }
+        }
+
+        if headerFromStash == nil, readsAsRetirement, state.receivingHandshakeFinished {
+            stateBeforeKeyChange = state
             state = await state.updateRemoteOneTimePublicKey(nil)
             // Sticky: host merges re-supply the stale remote key from cached props;
             // without this flag an epoch would re-inject it and re-cite a key the
@@ -783,8 +811,18 @@ public actor MessageRatchet {
             state = await state.updateRemoteOneTimeKeyRetired(true)
             configuration.state = state
         }
-        
-        if await core.hasReceivingKeyChanges(state: state, header: message.header) {
+
+        // Keys the host offered on this receive reach the row only through the epoch a
+        // key-change frame runs. A frame that proves stale restores `stateBeforeKeyChange`,
+        // which never held them, and a frame that fails commits nothing.
+        let offeredLocalKeys = configuration.offeredLocalKeys
+        configuration.offeredLocalKeys = nil
+        if headerFromStash == nil, readsAsKeyChange {
+            stateBeforeKeyChange = state
+            if let offeredLocalKeys {
+                state = await state.updateLocalLongTermPrivateKey(offeredLocalKeys.longTerm)
+                state = await state.updateLocalMLKEMPrivateKey(offeredLocalKeys.mlKEM)
+            }
             configuration.state = state
             state = try await core.diffieHellmanRatchet(
                 header: message.header,
@@ -792,9 +830,9 @@ public actor MessageRatchet {
                 persist: false)
             configuration.state = state
         }
-        
+
         // HEADER DECRYPTION PHASE
-        if !state.receivingHandshakeFinished {
+        if headerFromStash == nil, !state.receivingHandshakeFinished {
             
             // If handshake not finished, derive header receiving key using PQXDH final key receiver.
             // This combines multiple DH operations to produce the symmetric key for header encryption.
@@ -809,24 +847,20 @@ public actor MessageRatchet {
             // Update state with new receiving header key and persist changes.
             state = await state.updateReceivingHeaderKey(finalHeaderReceivingKey)
             configuration.state = state
-        } else {
-            // If handshake completed, ratchet receiving header key forward to derive next header key.
-            if state.headerIndex == 0 {
-                guard let receivingHeaderKey = state.receivingHeaderKey else {
-                    throw RatchetError.receivingHeaderKeyIsNil
-                }
-                let newReceivingHeaderKey = try await core.deriveChainKey(from: receivingHeaderKey, configuration: core.defaultRatchetConfiguration)
-                state = await state.updateReceivingHeaderKey(newReceivingHeaderKey)
-                configuration.state = state
-            }
         }
         
         // Decrypt the header now that the appropriate key is available.
-        let (header, headerState) = try await decryptHeaderWithWorkingState(
-            encryptedHeader: message.header,
-            configuration: configuration,
-            persistAdvancedState: false)
-        state = headerState
+        let header: EncryptedHeader
+        if let headerFromStash {
+            header = headerFromStash.header
+            state = await state.removeSkippedHeaderMessage(headerFromStash.consumed)
+        } else {
+            let (opened, headerState) = try await decryptHeaderWithWorkingState(
+                encryptedHeader: message.header,
+                configuration: configuration)
+            header = opened
+            state = headerState
+        }
         
         // Ensure header was successfully decrypted before continuing.
         guard let decrypted = header.decrypted else {
@@ -848,26 +882,38 @@ public actor MessageRatchet {
         state = await state.updateReceivingNextHeaderKey(newReceivingHeaderKey)
         
         // Skipped-key lookup. The chain tag (sender's per-turn ratchet key) disambiguates
-        // equal message indices across ratchet turns.
-        if let key = state.skippedMessageKeys.first(where: {
-            $0.messageIndex == decrypted.messageNumber &&
-            $0.remoteLongTermPublicKey == header.remoteLongTermPublicKey &&
-            $0.remoteMLKEMPublicKey == header.remoteMLKEMPublicKey.rawRepresentation &&
-            $0.chainRatchetPublicKey == decrypted.ratchetPublicKey
-        }) {
+        // equal message indices across ratchet turns, but a sender epoch keeps its ratchet key,
+        // so entries can share it across chains. Only the key that opens the frame is its key;
+        // with none, the frame carries on to its chain.
+        for key in state.skippedMessageKeys where
+            key.messageIndex == decrypted.messageNumber &&
+            key.remoteLongTermPublicKey == header.remoteLongTermPublicKey &&
+            key.remoteMLKEMPublicKey == header.remoteMLKEMPublicKey.rawRepresentation &&
+            key.chainRatchetPublicKey == decrypted.ratchetPublicKey {
             logger.log(level: .trace, message: "Trying skipped message key index \(key.messageIndex)")
-            if let oneTimeKey = key.remoteOneTimePublicKey, oneTimeKey != header.remoteOneTimePublicKey?.rawRepresentation {
-                throw RatchetError.expiredKey
-            }
-            let plaintext = try await processFoundMessage(
+            guard let plaintext = try? await processFoundMessage(
                 ratchetMessage: message,
                 usingMessageKey: key.messageKey,
-                messageNumber: decrypted.messageNumber)
+                messageNumber: decrypted.messageNumber) else { continue }
+            // A stashed key opened it, so this frame is older than our state and the keys it
+            // carries are older than ours, not new ones: the change they read as never happened.
+            if let stateBeforeKeyChange {
+                // The row stands as it was, stash included: a stashed key would have opened this
+                // header before anything was read into the frame, so the scan opened it, and the
+                // scan leaves used keys in the working stash and trims live ones.
+                state = stateBeforeKeyChange
+            }
+            let stashedKeys = state.skippedMessageKeys.count
             state = await state.removeSkippedMessage(key)
-            state = await markAlreadyDecrypted(
-                decrypted.messageNumber,
-                in: state,
-                configuration: core.defaultRatchetConfiguration)
+            // A key the row never held came from this epoch's tail of the row's own chain, ahead of
+            // its count: marking it stops a replay's epoch stashing it again. A key the row held is
+            // behind the count or on another chain, where a mark would hide a live index from a gap.
+            if state.skippedMessageKeys.count == stashedKeys {
+                state = await markAlreadyDecrypted(
+                    decrypted.messageNumber,
+                    in: state,
+                    configuration: core.defaultRatchetConfiguration)
+            }
 
             configuration.state = state
             try await core.updateSessionIdentity(configuration: configuration, persist: true)
@@ -957,6 +1003,13 @@ public actor MessageRatchet {
                 messageNumber: decrypted.messageNumber,
             )
 
+            // A retirement frame that overtook the peer's first frame: the bootstrap above
+            // needed the held one-time key, and the row drops it now that the frame has opened.
+            if readsAsRetirement {
+                state = await state.updateRemoteOneTimePublicKey(nil)
+                state = await state.updateRemoteOneTimeKeyRetired(true)
+            }
+
             // If an OTK was used for this initial message and enforcement is enabled,
             // notify the delegate only after auth succeeds. The state copy is kept:
             // the key participates in header PQXDH and epoch re-keys until the
@@ -988,10 +1041,45 @@ public actor MessageRatchet {
             // Subsequent messages after handshake, decrypt using prepared MK, then commit prepared state exactly once
             guard let messageKey = preparedMessageKey else { throw RatchetError.decryptionFailed }
             // Try decrypt without committing state
-            let plaintext = try await processFoundMessage(
-                ratchetMessage: message,
-                usingMessageKey: messageKey,
-                messageNumber: decrypted.messageNumber)
+            let plaintext: Data
+            do {
+                plaintext = try await processFoundMessage(
+                    ratchetMessage: message,
+                    usingMessageKey: messageKey,
+                    messageNumber: decrypted.messageNumber)
+            } catch {
+                // An epoch frame advertising a ratchet key the row had not seen may follow a turn
+                // frame still in flight: the sender stepped on that frame and ran its epoch on the
+                // stepped root, the reverse of the order taken above. The header cannot tell the
+                // two apart; the payload can, so the other order is tried before the frame is
+                // given up.
+                guard performedReceivingStep, readsAsKeyChange, headerFromStash == nil,
+                      let before = stateBeforeKeyChange,
+                      let alternative = try await epochAfterReceivingStep(
+                        before: before,
+                        offeredLocalKeys: offeredLocalKeys,
+                        header: decrypted,
+                        message: message,
+                        configuration: configuration,
+                        opened: state) else {
+                    throw error
+                }
+                let (alternativeState, alternativeKey) = try await deriveMessageKey(
+                    header: header,
+                    configuration: core.defaultRatchetConfiguration,
+                    state: alternative)
+                plaintext = try await processFoundMessage(
+                    ratchetMessage: message,
+                    usingMessageKey: alternativeKey,
+                    messageNumber: decrypted.messageNumber)
+                state = await alternativeState.updateReceivingHandshakeFinished(true)
+            }
+            // A retirement frame whose receiving step finished the handshake here rather than
+            // in the bootstrap branch: the row drops the one-time key now that the frame opened.
+            if readsAsRetirement, state.remoteOneTimePublicKey != nil {
+                state = await state.updateRemoteOneTimePublicKey(nil)
+                state = await state.updateRemoteOneTimeKeyRetired(true)
+            }
             // A receiving ratchet step that completed the initial handshake still owes the
             // one-time-key consumption notification the bootstrap branch would have
             // performed. The state copy is kept until the retirement gate removes it.
@@ -1012,6 +1100,62 @@ public actor MessageRatchet {
             try await core.updateSessionIdentity(configuration: configuration, persist: true)
             return plaintext
         }
+    }
+
+    /// The row in the sender's order for an epoch frame that follows a turn step still in
+    /// flight: the receiving step on the row as it was before the epoch, then the epoch on the
+    /// stepped root. The header key came from PQXDH and the stashes from the old chain, which
+    /// the order does not change, so what the header phase established on `opened` is kept.
+    /// `nil` when the frame advertises no unseen ratchet key, so there is no other order.
+    private func epochAfterReceivingStep(
+        before: RatchetState,
+        offeredLocalKeys: RatchetStateCore.OfferedLocalKeys?,
+        header decrypted: MessageHeader,
+        message: RatchetMessage,
+        configuration: RatchetStateCore.SessionConfiguration,
+        opened: RatchetState
+    ) async throws -> RatchetState? {
+        guard decrypted.ratchetPublicKey != before.remoteRatchetPublicKey,
+              let headerKEMCiphertext = decrypted.ratchetKEMCiphertext,
+              let localRatchetPrivateKey = before.localRatchetPrivateKey,
+              let localRatchetKEMPrivateKey = before.localRatchetKEMPrivateKey,
+              before.rootKey != nil else {
+            return nil
+        }
+        var stepped = before
+        if let offeredLocalKeys {
+            stepped = await stepped.updateLocalLongTermPrivateKey(offeredLocalKeys.longTerm)
+            stepped = await stepped.updateLocalMLKEMPrivateKey(offeredLocalKeys.mlKEM)
+        }
+        // The chain the row was on may still have frames in flight. The epoch below stashes
+        // the turn chain's tail, as the sender's epoch left it; the step would stash this
+        // chain's tail only up to the turn frame's count, which the epoch frame does not carry.
+        stepped = await core.stashOldReceivingChainTail(on: stepped)
+        stepped = try await performReceivingRatchetStep(
+            on: stepped,
+            header: decrypted,
+            headerRatchetKey: decrypted.ratchetPublicKey,
+            headerKEMCiphertext: headerKEMCiphertext,
+            localRatchetPrivateKey: localRatchetPrivateKey,
+            localRatchetKEMPrivateKey: localRatchetKEMPrivateKey)
+        var configuration = configuration
+        configuration.state = stepped
+        var redone = try await core.diffieHellmanRatchet(
+            header: message.header,
+            configuration: configuration,
+            persist: false)
+        if let receivingHeaderKey = opened.receivingHeaderKey {
+            redone = await redone.updateReceivingHeaderKey(receivingHeaderKey)
+        }
+        redone = await redone.updateReceivingNextHeaderKey(opened.nextReceivingHeaderKey)
+        // The header stash the first order left holds the same epoch keys, derived from the
+        // same key, plus whatever the scan passed on its way to this header: the keys of the
+        // epoch's earlier frames when a later one lands first.
+        redone = await redone.setSkippedHeaderMessages(opened.skippedHeaderMessages)
+        if opened.peerSupportsOneTimeKeyRetirement {
+            redone = await redone.updatePeerSupportsOneTimeKeyRetirement(true)
+        }
+        return redone
     }
 
     private func markAlreadyDecrypted(
@@ -1058,14 +1202,18 @@ public actor MessageRatchet {
                     messageKey: messageKey,
                     chainRatchetPublicKey: chainTag)
                 
-                if !state.skippedMessageKeys.contains(where: { $0.messageIndex == i && $0.chainRatchetPublicKey == chainTag }) && !state.alreadyDecryptedMessageNumbers.contains(i) {
+                if !state.alreadyDecryptedMessageNumbers.contains(i) {
                     state = await state.updateSkippedMessage(skippedMessageKey: skipped)
                 }
                 state = await state.updateSkippedMessageIndex(i)
                 receivingKey = nextReceivingKey
             }
+            // The stash is bounded first-in, first-out like the header stash: a gap keeps its
+            // own keys and evicts the oldest unclaimed ones.
+            state = await state.removeFirstSkippedMessages(
+                count: state.skippedMessageKeys.count - configuration.maxSkippedMessageKeys)
         }
-        
+
         // Prepare current MK_n and next CK
         let messageKey = try await core.symmetricKeyRatchet(from: receivingKey) //mk_n
         let nextReceivingChain = try await core.deriveChainKey(from: receivingKey, configuration: configuration) //ck_after_n
@@ -1236,8 +1384,7 @@ public actor MessageRatchet {
                     let nextReceivingKey = try await core.deriveChainKey(
                         from: oldReceivingKey,
                         configuration: ratchetConfiguration)
-                    if !state.skippedMessageKeys.contains(where: { $0.messageIndex == i && $0.chainRatchetPublicKey == oldChainTag })
-                        && !state.alreadyDecryptedMessageNumbers.contains(i) {
+                    if !state.alreadyDecryptedMessageNumbers.contains(i) {
                         state = await state.updateSkippedMessage(skippedMessageKey: SkippedMessageKey(
                             remoteLongTermPublicKey: state.remoteLongTermPublicKey,
                             remoteOneTimePublicKey: state.remoteOneTimePublicKey?.rawRepresentation,
@@ -1248,9 +1395,11 @@ public actor MessageRatchet {
                     }
                     oldReceivingKey = nextReceivingKey
                 }
+                state = await state.removeFirstSkippedMessages(
+                    count: state.skippedMessageKeys.count - ratchetConfiguration.maxSkippedMessageKeys)
             }
         }
-        
+
         // 2. Hybrid secrets: our current ratchet private (whose public the sender saw)
         //    against the sender's fresh ratchet public.
         let dhOutput = try await core.ratchetDH(
@@ -1405,84 +1554,79 @@ extension MessageRatchet {
 
 extension MessageRatchet {
     
-    /// Decrypts an encrypted header using skipped and current/advanced header keys.
+    /// Decrypts an encrypted header using skipped keys and the next keys on the header chain.
     ///
-    /// The method attempts header decryption in the following bounded order per call:
-    /// 1. All stashed header keys in `skippedHeaderMessages` (to handle out-of-order delivery)
-    /// 2. The current `receivingHeaderKey`
-    /// 3. Iteratively stashes the current header key and advances to the next header key,
-    ///    up to `maxSkippedMessageKeys`
+    /// `receivingHeaderKey` holds the newest key that opened a frame, or the PQXDH result while the
+    /// handshake is unfinished. The method attempts header decryption in the following bounded order
+    /// per call:
+    /// 1. All stashed header keys in `skippedHeaderMessages` (to handle out-of-order delivery). A
+    ///    match removes that entry and leaves `receivingHeaderKey` untouched.
+    /// 2. The next header key, advancing up to `maxSkippedMessageKeys` times. A match moves
+    ///    `receivingHeaderKey` to that key and stashes only the keys scanned before it, so a key
+    ///    that opened a frame never enters the stash.
+    ///
+    /// The stash is bounded first-in, first-out: when a new gap would pass `maxSkippedMessageKeys`,
+    /// the oldest entries are dropped and the frame still decrypts. A full stash never rejects a
+    /// frame; only running out of scan steps in one call does.
+    ///
+    /// Rows persisted before used keys stayed out of the stash keep those stale entries until later
+    /// gaps evict them, which costs about `maxSkippedMessageKeys` extra AEAD attempts per frame. That
+    /// cost is accepted: such a row decrypts its next frame without a lane reset.
     ///
     /// - Parameters:
     ///   - encryptedHeader: The received `EncryptedHeader` to decrypt.
     ///   - configuration: The session configuration containing ratchet state.
-    /// - Returns: The same `EncryptedHeader` with its `decrypted` header populated on success.
+    /// - Returns: The same `EncryptedHeader` with its `decrypted` header populated on success, and the
+    ///   working state to commit once the payload decrypts.
     /// - Throws:
     ///   - `RatchetError.stateUninitialized` if session state is unavailable.
     ///   - `RatchetError.receivingHeaderKeyIsNil` if the current header key is missing.
     ///   - `RatchetError.maxSkippedHeadersExceeded` if the bounded advancement limit is reached.
-    ///   - `CryptoError.decryptionFailed` if decryption fails with a tried key.
     ///
     /// - Important: Do not surface low-level crypto errors to untrusted clients; map to application-safe errors.
-    func decryptHeader(
-        encryptedHeader: EncryptedHeader,
-        configuration: RatchetStateCore.SessionConfiguration
-    ) async throws -> EncryptedHeader {
-        let (header, _) = try await decryptHeaderWithWorkingState(
-            encryptedHeader: encryptedHeader,
-            configuration: configuration,
-            persistAdvancedState: true)
-        return header
-    }
-
     private func decryptHeaderWithWorkingState(
         encryptedHeader: EncryptedHeader,
-        configuration: RatchetStateCore.SessionConfiguration,
-        persistAdvancedState: Bool
+        configuration: RatchetStateCore.SessionConfiguration
     ) async throws -> (EncryptedHeader, RatchetState) {
-        var configuration = configuration
+        guard let state = configuration.state else {
+            throw RatchetError.stateUninitialized
+        }
+        // Try any stashed header keys first
+        for skipped in state.skippedHeaderMessages {
+            if let header = try? await attemptHeaderDecryption(encryptedHeader: encryptedHeader, chainKey: skipped.chainKey) {
+                // Evict the consumed skipped header key from the working state. Each header
+                // chain key decrypts exactly one message's header, so once matched it can
+                // never be needed again. The eviction only persists when the caller commits
+                // this working state after a successful payload decrypt.
+                let stateAfterUse = await state.removeSkippedHeaderMessage(skipped)
+                return (header, stateAfterUse)
+            }
+        }
+        guard let receivingHeaderKey = state.receivingHeaderKey else {
+            throw RatchetError.receivingHeaderKeyIsNil
+        }
+        let ratchetConfiguration = await core.defaultRatchetConfiguration
+        var candidate = receivingHeaderKey
+        if state.receivingHandshakeFinished {
+            candidate = try await core.deriveChainKey(from: receivingHeaderKey, configuration: ratchetConfiguration)
+        }
+        var scannedKeys: [SymmetricKey] = []
         // Note: `0...max` (not `0..<max`) is intentional — a gap of exactly `maxSkippedMessageKeys`
-        // requires `max` advance iterations plus one final attempt with the advanced key. The cap
-        // itself is enforced by the skippedHeaderMessages count guard below.
-        for _ in await 0...core.defaultRatchetConfiguration.maxSkippedMessageKeys {
-            guard let state = configuration.state else {
-                throw RatchetError.stateUninitialized
-            }
-            // Try any stashed header keys first
-            for skipped in state.skippedHeaderMessages {
-                if let header = try? await attemptHeaderDecryption(encryptedHeader: encryptedHeader, chainKey: skipped.chainKey) {
-                    // Evict the consumed skipped header key from the working state. Each header
-                    // chain key decrypts exactly one message's header, so once matched it can
-                    // never be needed again. The eviction only persists when the caller commits
-                    // this working state after a successful payload decrypt.
-                    let stateAfterUse = await state.removeSkippedHeaderMessage(skipped)
-                    return (header, stateAfterUse)
+        // requires `max` advance iterations plus one final attempt with the advanced key.
+        for _ in 0...ratchetConfiguration.maxSkippedMessageKeys {
+            if let header = try? await attemptHeaderDecryption(encryptedHeader: encryptedHeader, chainKey: candidate) {
+                var stateAfterUse = await state.updateReceivingHeaderKey(candidate)
+                for scannedKey in scannedKeys {
+                    stateAfterUse = await stateAfterUse.incrementSkippedHeaderIndex()
+                    let skippedHeader = SkippedHeaderMessage(chainKey: scannedKey, index: stateAfterUse.headerIndex)
+                    stateAfterUse = await stateAfterUse.updateSkippedHeaderMessage(skippedHeader)
                 }
+                stateAfterUse = await stateAfterUse.removeFirstSkippedHeaderMessages(
+                    count: stateAfterUse.skippedHeaderMessages.count - ratchetConfiguration.maxSkippedMessageKeys)
+                return (header, stateAfterUse)
             }
-            // Try current receiving header key
-            guard let chainKey = state.receivingHeaderKey else {
-                throw RatchetError.receivingHeaderKeyIsNil
-            }
-            if let header = try? await attemptHeaderDecryption(encryptedHeader: encryptedHeader, chainKey: chainKey) {
-                return (header, state)
-            }
-            // If still failing, advance header chain until we either decrypt or hit the cap
-            if await state.skippedHeaderMessages.count >= core.defaultRatchetConfiguration.maxSkippedMessageKeys {
-                throw RatchetError.maxSkippedHeadersExceeded
-            }
-            var stateToAdvance = state
-            stateToAdvance = await stateToAdvance.incrementSkippedHeaderIndex()
-            guard let currentHeaderKey = stateToAdvance.receivingHeaderKey else {
-                throw RatchetError.receivingHeaderKeyIsNil
-            }
-            let skippedHeader = SkippedHeaderMessage(chainKey: currentHeaderKey, index: stateToAdvance.headerIndex)
-            stateToAdvance = await stateToAdvance.updateSkippedHeaderMessage(skippedHeader)
-            let nextChainKey = try await core.deriveChainKey(from: currentHeaderKey, configuration: core.defaultRatchetConfiguration)
-            stateToAdvance = await stateToAdvance.updateReceivingHeaderKey(nextChainKey)
-            configuration.state = stateToAdvance
-            if persistAdvancedState {
-                try await core.updateSessionIdentity(configuration: configuration, persist: true)
-            }
+            scannedKeys.append(candidate)
+            candidate = try await core.deriveChainKey(from: candidate, configuration: ratchetConfiguration)
         }
         throw RatchetError.maxSkippedHeadersExceeded
     }

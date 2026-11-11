@@ -63,11 +63,13 @@ extension RatchetStateCore {
                     // Retired one-time keys (4.1) stay retired through host-driven
                     // epochs: the host's cached props re-supply the stale keys, and
                     // re-injecting them would re-cite/re-embed material the lane
-                    // has already discarded.
+                    // has already discarded. The same holds for a lane that never
+                    // held the peer's OTK: a host epoch may refresh a key the lane
+                    // already cites, never introduce one the peer has no state for.
                     let localRetired = state.localOneTimeKeyRetired
-                    let remoteRetired = state.remoteOneTimeKeyRetired
+                    let remoteOneTime = hostEpochRemoteOneTimePublicKey(state: state, keys: keys)
                     currentProps.state = await currentProps.state?.updateRemoteLongTermPublicKey(keys.remoteLongTermPublicKey)
-                    currentProps.state = await currentProps.state?.updateRemoteOneTimePublicKey(remoteRetired ? nil : keys.remoteOneTimePublicKey)
+                    currentProps.state = await currentProps.state?.updateRemoteOneTimePublicKey(remoteOneTime)
                     currentProps.state = await currentProps.state?.updateRemoteMLKEMPublicKey(keys.remoteMLKEMPublicKey)
                     currentProps.longTermPublicKey = keys.remoteLongTermPublicKey
                     currentProps.oneTimePublicKey = keys.remoteOneTimePublicKey
@@ -106,12 +108,18 @@ extension RatchetStateCore {
                     if let state = currentProps.state {
                         let remoteChanged = hasReceivingKeyChanges(state: state, header: header)
                         let localChanged = localKeysChanged(state: state, keys: keys)
+                        // Only PQXDH reads a changed long-term or ML-KEM key, so the row takes
+                        // it inside the epoch a key-change frame runs (see `decryptImpl`). A
+                        // chain frame leaves a rotated key for the next send to find, which runs
+                        // the epoch the peer mirrors. So does a row still waiting on the peer's
+                        // first frame: that frame is keyed to the keys the row sent with.
+                        configuration.offeredLocalKeys = localChanged
+                            ? OfferedLocalKeys(longTerm: keys.localLongTermPrivateKey, mlKEM: keys.localMLKEMPrivateKey)
+                            : nil
                         if remoteChanged || localChanged {
-                            currentProps.state = await currentProps.state?.updateLocalLongTermPrivateKey(keys.localLongTermPrivateKey)
                             // Keep a retired local OTK (4.1) out of state even when
                             // the host re-supplies it.
                             currentProps.state = await currentProps.state?.updateLocalOneTimePrivateKey(state.localOneTimeKeyRetired ? nil : keys.localOneTimePrivateKey)
-                            currentProps.state = await currentProps.state?.updateLocalMLKEMPrivateKey(keys.localMLKEMPrivateKey)
                         }
                     } else {
                         let state = try await setState(for: messageType, configuration: configuration)
@@ -145,12 +153,12 @@ extension RatchetStateCore {
                             props.setOneTimePublicKey(key)
                         }
                         props.setMLKEMPublicKey(keys.remoteMLKEMPublicKey)
-                        // Retired one-time keys (4.1) stay retired through
+                        // Retired or never-held one-time keys (4.1) stay out of
                         // host-driven epochs (see cached branch above).
                         let localRetired = state.localOneTimeKeyRetired
-                        let remoteRetired = state.remoteOneTimeKeyRetired
+                        let remoteOneTime = hostEpochRemoteOneTimePublicKey(state: state, keys: keys)
                         state = await state.updateRemoteLongTermPublicKey(keys.remoteLongTermPublicKey)
-                        state = await state.updateRemoteOneTimePublicKey(remoteRetired ? nil : keys.remoteOneTimePublicKey)
+                        state = await state.updateRemoteOneTimePublicKey(remoteOneTime)
                         state = await state.updateRemoteMLKEMPublicKey(keys.remoteMLKEMPublicKey)
                         configuration.state = state
                         state = try await diffieHellmanRatchet(
@@ -179,12 +187,15 @@ extension RatchetStateCore {
                     if let header = keys.header {
                         let remoteChanged = hasReceivingKeyChanges(state: state, header: header)
                         let localChanged = localKeysChanged(state: state, keys: keys)
+                        // A changed long-term or ML-KEM key is offered to the epoch (see the
+                        // cached branch above).
+                        configuration.offeredLocalKeys = localChanged
+                            ? OfferedLocalKeys(longTerm: keys.localLongTermPrivateKey, mlKEM: keys.localMLKEMPrivateKey)
+                            : nil
                         if remoteChanged || localChanged {
-                            state = await state.updateLocalLongTermPrivateKey(keys.localLongTermPrivateKey)
                             // Keep a retired local OTK (4.1) out of state even when
                             // the host re-supplies it.
                             state = await state.updateLocalOneTimePrivateKey(state.localOneTimeKeyRetired ? nil : keys.localOneTimePrivateKey)
-                            state = await state.updateLocalMLKEMPrivateKey(keys.localMLKEMPrivateKey)
                         }
                     } else {
                         if state.remoteLongTermPublicKey != keys.remoteLongTermPublicKey {
@@ -221,7 +232,12 @@ extension RatchetStateCore {
             logger.log(level: .trace, message: "Receiving long term key has changed")
             return true
         }
-        if state.remoteOneTimePublicKey != header.remoteOneTimePublicKey {
+        // A row dropping a one-time key is retirement (4.1): decrypt adopts it, no epoch. On a
+        // row still waiting on the peer's first frame the retirement frame may have overtaken
+        // that frame; the bootstrap PQXDH still needs the held key, so decrypt adopts the nil
+        // once the frame has opened.
+        if state.remoteOneTimePublicKey != header.remoteOneTimePublicKey,
+           header.remoteOneTimePublicKey != nil {
             logger.log(level: .trace, message: "Receiving one time key has changed")
             return true
         }
@@ -244,7 +260,11 @@ extension RatchetStateCore {
         }
         logger.log(level: .trace, message: "Starting PQXDH re-key (epoch) step")
 
+        // Either side's epoch can overtake frames this row will still open: the peer's
+        // overtakes its own earlier frames, ours is crossed by frames the peer sent before it
+        // saw our epoch. Both stash the old chain's tail and header keys.
         state = await stashOldReceivingChainTail(on: state)
+        state = await stashOldReceivingHeaderChain(on: state)
         state = await state
             .updatePreviousMessagesCount(state.sentMessagesCount)
             .updateSentMessagesCount(0)
@@ -257,12 +277,17 @@ extension RatchetStateCore {
 
         if let header {
             logger.log(level: .trace, message: "Updating remote public keys from header")
+            let heldRemoteOneTimeKey = state.remoteOneTimePublicKey != nil
             state = await state.updateRemoteLongTermPublicKey(header.remoteLongTermPublicKey)
             state = await state.updateRemoteOneTimePublicKey(header.remoteOneTimePublicKey)
             state = await state.updateRemoteMLKEMPublicKey(header.remoteMLKEMPublicKey)
-            // An epoch header carrying a one-time key re-arms the peer's lane (4.1).
+            // An epoch header carrying a one-time key re-arms the peer's lane (4.1);
+            // one that drops a key the lane held retires it, like the chain-frame
+            // adoption path, so host epochs never re-inject the cached copy.
             if header.remoteOneTimePublicKey != nil, state.remoteOneTimeKeyRetired {
                 state = await state.updateRemoteOneTimeKeyRetired(false)
+            } else if header.remoteOneTimePublicKey == nil, heldRemoteOneTimeKey, !state.remoteOneTimeKeyRetired {
+                state = await state.updateRemoteOneTimeKeyRetired(true)
             }
 
             let pqxdhSecret = try await derivePQXDHFinalKeyReceiver(
@@ -311,6 +336,16 @@ extension RatchetStateCore {
             try await updateSessionIdentity(configuration: configuration)
         }
         return state
+    }
+
+    /// Remote one-time key a host-driven epoch may carry. Bootstrap OTKs enter a
+    /// lane only through a header (lane creation or a peer re-arm); the host's
+    /// cached copy can refresh a key the lane already cites but never introduce
+    /// one on a lane that is retired or never held it, since the peer has no
+    /// state copy to decrypt against.
+    private func hostEpochRemoteOneTimePublicKey(state: RatchetState, keys: EncryptionKeys) -> X25519PublicKey? {
+        guard !state.remoteOneTimeKeyRetired, state.remoteOneTimePublicKey != nil else { return nil }
+        return keys.remoteOneTimePublicKey
     }
 
     private func sendingKeysChanged(state: RatchetState, keys: EncryptionKeys) -> Bool {
@@ -402,26 +437,26 @@ extension RatchetStateCore {
         return await state.updateSendingKey(initialChainKey)
     }
 
-    private func stashOldReceivingChainTail(on state: RatchetState) async -> RatchetState {
+    func stashOldReceivingChainTail(on state: RatchetState) async -> RatchetState {
         let epochTailWindow = 32
         guard state.receivingHandshakeFinished,
               var receivingKey = state.receivingKey else {
             return state
         }
         var state = state
-        let capacity = max(0, defaultRatchetConfiguration.maxSkippedMessageKeys - state.skippedMessageKeys.count)
-        let tailLength = min(epochTailWindow, capacity)
-        guard tailLength > 0 else { return state }
         guard let oldChainTag = state.remoteRatchetPublicKey else { return state }
-        for i in state.receivedMessagesCount ..< (state.receivedMessagesCount + tailLength) {
+        // The tail is stashed whole and the oldest entries make room for it: a stash that
+        // filled up with keys no frame will claim (gaps that never closed, earlier epochs)
+        // used to shrink the window and then close it, so a frame the epoch overtook was lost
+        // although only a few were in flight.
+        for i in state.receivedMessagesCount ..< (state.receivedMessagesCount + epochTailWindow) {
             guard let messageKey = try? await symmetricKeyRatchet(from: receivingKey),
                   let nextReceivingKey = try? await deriveChainKey(
                     from: receivingKey,
                     configuration: defaultRatchetConfiguration) else {
                 break
             }
-            if !state.skippedMessageKeys.contains(where: { $0.messageIndex == i && $0.chainRatchetPublicKey == oldChainTag })
-                && !state.alreadyDecryptedMessageNumbers.contains(i) {
+            if !state.alreadyDecryptedMessageNumbers.contains(i) {
                 state = await state.updateSkippedMessage(skippedMessageKey: SkippedMessageKey(
                     remoteLongTermPublicKey: state.remoteLongTermPublicKey,
                     remoteOneTimePublicKey: state.remoteOneTimePublicKey?.rawRepresentation,
@@ -432,6 +467,32 @@ extension RatchetStateCore {
             }
             receivingKey = nextReceivingKey
         }
-        return state
+        return await state.removeFirstSkippedMessages(
+            count: state.skippedMessageKeys.count - defaultRatchetConfiguration.maxSkippedMessageKeys)
+    }
+
+    /// Keeps the old receiving header chain openable after an epoch moves the lane to a new
+    /// one, as `stashOldReceivingChainTail` does for its message keys. A frame the epoch
+    /// overtook has its header key on the old chain. Re-deriving that chain from the frame's
+    /// bootstrap ciphertext stops working once our one-time key is retired, so the frame can
+    /// only be opened from the stash. A frame opened this way carries the old epoch's digest,
+    /// which is how the host tells it from one the peer sent on the row's current epoch.
+    private func stashOldReceivingHeaderChain(on state: RatchetState) async -> RatchetState {
+        let epochTailWindow = 32
+        guard state.receivingHandshakeFinished,
+              var headerKey = state.receivingHeaderKey else {
+            return state
+        }
+        var state = state
+        for _ in 0 ..< epochTailWindow {
+            guard let next = try? await deriveChainKey(from: headerKey, configuration: defaultRatchetConfiguration) else {
+                break
+            }
+            state = await state.incrementSkippedHeaderIndex()
+            state = await state.updateSkippedHeaderMessage(SkippedHeaderMessage(chainKey: next, index: state.headerIndex))
+            headerKey = next
+        }
+        return await state.removeFirstSkippedHeaderMessages(
+            count: state.skippedHeaderMessages.count - defaultRatchetConfiguration.maxSkippedMessageKeys)
     }
 }
