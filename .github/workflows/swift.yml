@@ -13,9 +13,9 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-          - os: macos-26
-            required_macos_major: '26'
-            required_xcode_major: '26'
+          - os: xcode-27
+            required_macos_major: '27'
+            required_xcode_major: '27'
 
     runs-on: ${{ matrix.os }}
 
@@ -27,7 +27,7 @@ jobs:
         if: ${{ runner.os == 'macOS' }}
         run: xcodebuild -version
 
-      - name: Require macOS 26 (macOS)
+      - name: Require macOS 27 (macOS)
         if: ${{ runner.os == 'macOS' }}
         shell: bash
         run: |
@@ -41,7 +41,7 @@ jobs:
             exit 1
           fi
 
-      - name: Require Xcode 26 (macOS)
+      - name: Require Xcode 27 (macOS)
         if: ${{ runner.os == 'macOS' }}
         shell: bash
         run: |
