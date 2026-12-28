@@ -352,6 +352,8 @@ public actor MessageRatchet {
     public func flushAndClose() async throws {
         guard !didShutdown else { return }
         try await core.flushAndClose()
+        derivedCurvePublicKeys.removeAll()
+        derivedMLKEMPublicKeys.removeAll()
         didShutdown = true
     }
 
@@ -557,25 +559,31 @@ public actor MessageRatchet {
     /// Public keys already worked out from a private key, by a digest of the
     /// private key. Rebuilding an ML-KEM key from its stored form costs more
     /// than the rest of an encrypt, and the same keys serve many messages.
-    private var derivedPublicKeys: [SHA256Digest: Data] = [:]
+    /// Curve25519 and ML-KEM keys are kept apart, so one kind is never answered with the other.
+    private var derivedCurvePublicKeys: [SHA256Digest: Data] = [:]
+    private var derivedMLKEMPublicKeys: [SHA256Digest: Data] = [:]
 
-    private func derivedPublicKey(of privateKey: Data, _ derive: (Data) throws -> Data) rethrows -> Data {
+    private func derivedPublicKey(
+        of privateKey: Data,
+        in known: inout [SHA256Digest: Data],
+        _ derive: (Data) throws -> Data
+    ) rethrows -> Data {
         let digest = SHA256.hash(data: privateKey)
-        if let known = derivedPublicKeys[digest] { return known }
+        if let publicKey = known[digest] { return publicKey }
         let publicKey = try derive(privateKey)
-        if derivedPublicKeys.count >= 64 { derivedPublicKeys.removeAll(keepingCapacity: true) }
-        derivedPublicKeys[digest] = publicKey
+        if known.count >= 64 { known.removeAll(keepingCapacity: true) }
+        known[digest] = publicKey
         return publicKey
     }
 
     private func curvePublicKey(of privateKey: Data) throws -> Data {
-        try derivedPublicKey(of: privateKey) {
+        try derivedPublicKey(of: privateKey, in: &derivedCurvePublicKeys) {
             try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: $0).publicKey.rawRepresentation
         }
     }
 
     private func mlKEMPublicKey(of encodedPrivateKey: Data) throws -> Data {
-        try derivedPublicKey(of: encodedPrivateKey) {
+        try derivedPublicKey(of: encodedPrivateKey, in: &derivedMLKEMPublicKeys) {
             try $0.decodeMLKem1024().publicKey.rawRepresentation
         }
     }
