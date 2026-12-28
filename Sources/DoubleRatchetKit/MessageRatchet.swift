@@ -554,6 +554,32 @@ public actor MessageRatchet {
         }
     }
     
+    /// Public keys already worked out from a private key, by a digest of the
+    /// private key. Rebuilding an ML-KEM key from its stored form costs more
+    /// than the rest of an encrypt, and the same keys serve many messages.
+    private var derivedPublicKeys: [SHA256Digest: Data] = [:]
+
+    private func derivedPublicKey(of privateKey: Data, _ derive: (Data) throws -> Data) rethrows -> Data {
+        let digest = SHA256.hash(data: privateKey)
+        if let known = derivedPublicKeys[digest] { return known }
+        let publicKey = try derive(privateKey)
+        if derivedPublicKeys.count >= 64 { derivedPublicKeys.removeAll(keepingCapacity: true) }
+        derivedPublicKeys[digest] = publicKey
+        return publicKey
+    }
+
+    private func curvePublicKey(of privateKey: Data) throws -> Data {
+        try derivedPublicKey(of: privateKey) {
+            try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: $0).publicKey.rawRepresentation
+        }
+    }
+
+    private func mlKEMPublicKey(of encodedPrivateKey: Data) throws -> Data {
+        try derivedPublicKey(of: encodedPrivateKey) {
+            try $0.decodeMLKem1024().publicKey.rawRepresentation
+        }
+    }
+
     private func encryptImpl(plainText: Data, sessionId: UUID) async throws -> RatchetMessage {
         logger.log(level: .trace, message: "Ratchet encrypt started")
         
@@ -584,9 +610,8 @@ public actor MessageRatchet {
               let ratchetKEMPrivate = state.localRatchetKEMPrivateKey else {
             throw RatchetError.stateUninitialized
         }
-        let localRatchetPublicKey = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: ratchetPrivate)
-            .publicKey.rawRepresentation
-        let localRatchetKEMPublicKey = try ratchetKEMPrivate.decodeMLKem1024().publicKey.rawRepresentation
+        let localRatchetPublicKey = try curvePublicKey(of: ratchetPrivate)
+        let localRatchetKEMPublicKey = try mlKEMPublicKey(of: ratchetKEMPrivate)
         let messageHeader = MessageHeader(
             previousChainLength: state.previousMessagesCount,
             messageNumber: state.sentMessagesCount,
@@ -648,15 +673,13 @@ public actor MessageRatchet {
         }
         
         // Step 5: Reconstruct local public keys to embed into the header.
-        let localLongTermPublicKey = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: state.localLongTermPrivateKey)
-            .publicKey.rawRepresentation
+        let localLongTermPublicKey = try curvePublicKey(of: state.localLongTermPrivateKey)
         var remoteOneTimePublicKey: RemoteOneTimePublicKey?
         if let localOneTimePrivateKey = state.localOneTimePrivateKey {
             let localOneTimePublicKey = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: localOneTimePrivateKey.rawRepresentation).publicKey.rawRepresentation
             remoteOneTimePublicKey = try RemoteOneTimePublicKey(id: localOneTimePrivateKey.id, localOneTimePublicKey)
         }
-        let localMLKEMPublicKey = try state.localMLKEMPrivateKey.rawRepresentation.decodeMLKem1024()
-            .publicKey.rawRepresentation
+        let localMLKEMPublicKey = try mlKEMPublicKey(of: state.localMLKEMPrivateKey.rawRepresentation)
         let remoteMLKEMPublicKey = try RemoteMLKEMPublicKey(id: state.localMLKEMPrivateKey.id, localMLKEMPublicKey)
         
         configuration.state = state
